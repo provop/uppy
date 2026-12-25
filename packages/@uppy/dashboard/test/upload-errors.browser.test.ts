@@ -91,6 +91,24 @@ test('Remove works after a single upload fails on mobile', async ({
   expect(instance.getFiles()).toHaveLength(0)
 })
 
+test('Done is available after removing the last failed upload', async () => {
+  const instance = setup({ outcomes: { 'a.txt': 'succeed', 'b.txt': 'fail' } })
+  await instance.upload()
+  await expect
+    .element(page.getByTitle('Upload failed', { exact: true }))
+    .toBeVisible()
+
+  await page.getByRole('button', { name: 'Remove file b.txt' }).click()
+
+  await expect.poll(title).toBe('Upload complete')
+  const done = page.getByRole('button', { name: 'Done', exact: true })
+  await expect.element(done).toBeVisible()
+  expect(instance.getFiles().map((file) => file.name)).toEqual(['a.txt'])
+
+  await done.click()
+  expect(instance.getFiles()).toHaveLength(0)
+})
+
 test('heading shows "Error" when all uploads fail', async () => {
   setup({ outcomes: { 'a.txt': 'fail', 'b.txt': 'fail' } }).upload()
   await expect.poll(title).toBe('Error')

@@ -476,6 +476,8 @@ export class Uppy<
 
   #storeUnsubscribe
 
+  #errorSource: { fileID: UppyFileId; message: string } | undefined
+
   #emitter = createEmitter()
 
   #preProcessors: Set<Processor> = new Set()
@@ -634,6 +636,18 @@ export class Uppy<
    * Updates state with a patch
    */
   setState(patch?: Partial<State<M, B>>): void {
+    this.#setState(patch)
+  }
+
+  // Record ownership before publishing state: listeners may synchronously write
+  // another error. Public setState and global errors have no file owner.
+  #setState(patch?: Partial<State<M, B>>, errorFileID?: UppyFileId): void {
+    if (patch && Object.hasOwn(patch, 'error')) {
+      this.#errorSource =
+        errorFileID != null && typeof patch.error === 'string'
+          ? { fileID: errorFileID, message: patch.error }
+          : undefined
+    }
     this.store.setState(patch)
   }
 
@@ -1384,11 +1398,12 @@ export class Uppy<
   }
 
   removeFiles(fileIDs: string[]): void {
-    const { files, currentUploads } = this.getState()
+    const { files, currentUploads, error } = this.getState()
+    const errorSource = this.#errorSource
     const updatedFiles = { ...files }
     const updatedUploads = { ...currentUploads }
 
-    const removedFiles = Object.create(null)
+    const removedFiles: Record<string, UppyFile<M, B>> = Object.create(null)
     for (const fileID of fileIDs) {
       if (files[fileID]) {
         removedFiles[fileID] = files[fileID]
@@ -1432,15 +1447,32 @@ export class Uppy<
       files: updatedFiles,
     }
 
+    let nextErrorFileID: UppyFileId | undefined
+
     // If all files were removed - allow new uploads,
     // and clear recoveredState
     if (Object.keys(updatedFiles).length === 0) {
       stateUpdate.allowNewUpload = true
       stateUpdate.error = null
       stateUpdate.recoveredState = null
+    } else if (
+      errorSource &&
+      error === errorSource.message &&
+      Object.hasOwn(removedFiles, errorSource.fileID)
+    ) {
+      // Keep another failed file's error, without clearing an unrelated global
+      // error or relying on the current translation of an older error message.
+      nextErrorFileID = this.#getFilesToRetry(updatedFiles)[0]
+      stateUpdate.error = nextErrorFileID
+        ? this.#formatFileUploadError(updatedFiles[nextErrorFileID])
+        : null
     }
 
-    this.setState(stateUpdate)
+    if (nextErrorFileID != null) {
+      this.#setState(stateUpdate, nextErrorFileID)
+    } else {
+      this.setState(stateUpdate)
+    }
     this.#updateTotalProgressThrottled()
 
     const removedFileIDs = Object.keys(removedFiles)
@@ -1520,8 +1552,11 @@ export class Uppy<
     this.emit('resume-all')
   }
 
-  #getFilesToRetry() {
-    const { files } = this.getState()
+  #formatFileUploadError(file: UppyFile<M, B>): string {
+    return `${this.i18n('failedToUpload', { file: file.name ?? '' })} ${file.error}`
+  }
+
+  #getFilesToRetry(files = this.getState().files) {
     return Object.keys(files).filter((fileId) => {
       const file = files[fileId]
       // Only retry files that have errors AND don't have missing required metadata
@@ -1800,6 +1835,10 @@ export class Uppy<
    * `error`, `file-removed`, `upload-progress`
    */
   #addListeners(): void {
+    // upload-error also emits a wrapped error without a file argument. Keep
+    // its source privately so the wrapped error doesn't overwrite ownership.
+    const uploadErrorSources = new WeakMap<object, UppyFileId>()
+
     // Type inference only works for inline functions so we have to type it again
     const errorHandler: UppyEventMap<M, B>['error'] = (
       error,
@@ -1811,7 +1850,18 @@ export class Uppy<
         errorMsg += ` ${error.details}`
       }
 
-      this.setState({ error: errorMsg })
+      const wrappedFileID = uploadErrorSources.get(error)
+      uploadErrorSources.delete(error)
+      const errorFileID = file?.id ?? wrappedFileID
+
+      if (errorFileID != null) {
+        // A listener may already have removed this file while handling the
+        // original upload-error. Don't bring its error back in that case.
+        if (!(errorFileID in this.getState().files)) return
+        this.#setState({ error: errorMsg }, errorFileID)
+      } else {
+        this.setState({ error: errorMsg })
+      }
 
       if (file != null && file.id in this.getState().files) {
         this.setFileState(file.id, {
@@ -1836,8 +1886,12 @@ export class Uppy<
         if (error.details) {
           newError.details += ` ${error.details}`
         }
+        if (file != null) uploadErrorSources.set(newError, file.id)
         this.#informAndEmit([newError])
       } else {
+        if (file != null && typeof error === 'object' && error != null) {
+          uploadErrorSources.set(error, file.id)
+        }
         this.#informAndEmit([error])
       }
     })
@@ -2485,9 +2539,10 @@ export class Uppy<
     const [stillFailedID] = this.#getFilesToRetry()
     if (stillFailedID && !error && Object.keys(currentUploads).length === 0) {
       const stillFailed = this.getFile(stillFailedID)
-      this.setState({
-        error: `${this.i18n('failedToUpload', { file: stillFailed.name ?? '' })} ${stillFailed.error}`,
-      })
+      this.#setState(
+        { error: this.#formatFileUploadError(stillFailed) },
+        stillFailedID,
+      )
     }
     if (result == null) {
       this.log(
